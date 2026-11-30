@@ -623,7 +623,8 @@ merged with a real `changeset version` commit baked in. Uses
 packages whose version isn't already on the registry, creates a GitHub
 Release per published package. The caller must use `@changesets/cli` 3:
 the action refuses CLI 2. A caller on CLI 2 stays pinned to a commit of
-this workflow from before the move to v2.
+this workflow from before the move to v2. CLI 3 also needs Node ^22.11
+(the `node-version` default), npm >= 10.9 or pnpm >= 10.
 
 ```yaml
 on:
@@ -631,7 +632,9 @@ on:
     branches: [main]
 jobs:
   publish:
-    uses: mssfoobar/.github/.github/workflows/npm-stable-publish.yml@main
+    # Pin by commit, not @main: a change here then reaches you only when
+    # you re-pin.
+    uses: mssfoobar/.github/.github/workflows/npm-stable-publish.yml@<commit sha>
     with:
       scope: '@mssfoobar'
 ```

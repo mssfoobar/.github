@@ -13,9 +13,10 @@ name: NPM Stable Publish
 # CALLERS NEED @changesets/cli 3. changesets/action v2 checks the
 # project's Changesets CLI and refuses v2, pointing at changesets/action@v1
 # (v2.0.0 release notes, #699). A caller still on CLI 2 must stay pinned to
-# a commit of this file from before the v2 move.
+# a commit of this file from before the v2 move. CLI 3 also needs Node
+# ^22.11 (the default below), npm >= 10.9 or pnpm >= 10.
 #
-# `createGithubReleases: true` produces a GitHub Release for each newly
+# `create-github-releases: true` produces a GitHub Release for each newly
 # published package. Pre-release versions are auto-marked as
 # "Pre-release" in GitHub's UI.
 #
