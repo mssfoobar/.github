@@ -6,20 +6,31 @@ name: NPM Stable Publish
 # + CHANGELOG) was already produced manually on the rc branch via
 # `npx changeset version` before that PR opened.
 #
-# Uses changesets/action@v1 in publish mode — it reads each workspace
+# Uses changesets/action@v2 in publish mode — it reads each workspace
 # package's version, compares to the registry, and publishes only
 # those that aren't already there. Idempotent: re-runs are safe.
 #
-# `createGithubReleases: true` produces a GitHub Release for each newly
+# CALLERS NEED @changesets/cli 3. changesets/action v2 checks the
+# project's Changesets CLI and refuses v2, pointing at changesets/action@v1
+# (v2.0.0 release notes, #699). A caller still on CLI 2 must stay pinned to
+# a commit of this file from before the v2 move. CLI 3 also needs Node
+# ^22.11 (the default below), npm >= 10.9 or pnpm >= 10.
+#
+# `create-github-releases: true` produces a GitHub Release for each newly
 # published package. Pre-release versions are auto-marked as
 # "Pre-release" in GitHub's UI.
 #
-# release-script note: changesets/action@v1 parses the publish command's
-# stdout to detect what got published and create matching GitHub
-# Releases. The parser expects the format produced by `changeset
-# publish`. Running `npm publish --workspaces` or `pnpm publish -r`
-# directly publishes successfully but the action can't extract
-# package@version pairs, so `createGithubReleases` silently no-ops.
+# release-script note: changesets/action@v2 learns what got published
+# from the output file the Changesets CLI writes to `$CHANGESETS_OUTPUT`
+# (no longer by parsing stdout), and creates the matching tags and GitHub
+# Releases from it. Only `changeset publish` writes that file: `npm publish
+# --workspaces` or `pnpm publish -r` publish successfully but the action
+# then warns and creates no tags or Releases. The run scripts below inherit
+# the step's environment, so `CHANGESETS_OUTPUT` reaches the CLI.
+#
+# Tags and Releases are pushed through the GitHub API with the job's
+# GITHUB_TOKEN (v2's default; v1 pushed tags with the git CLI), hence
+# `contents: write`.
 # Recommended `release:stable` for both managers: `changeset publish`.
 # Both npm-run and pnpm-run inject `./node_modules/.bin` into PATH, so
 # the bare `changeset` resolves correctly under either manager — no
@@ -46,7 +57,9 @@ on:
       node-version:
         required: false
         type: string
-        default: '20'
+        # @changesets/cli 3 needs Node ^22.11 || ^24 || >=26; on 20 it
+        # crashes ("enableCompileCache is not a function").
+        default: '22'
       scope:
         required: true
         type: string
@@ -116,11 +129,17 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # v2 renamed the inputs (publish -> publish-script, createGithubReleases
+      # -> create-github-releases) and reads the token only from
+      # `github-token`, never from the GITHUB_TOKEN environment variable.
+      # NODE_AUTH_TOKEN stays: setup-node's .npmrc reads it for the publish.
+      # With create-github-releases false, v2 still pushes git tags (its new
+      # push-git-tags defaults to true); v1 pushed none.
       - name: Publish via changesets/action
-        uses: changesets/action@v1
+        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
-          publish: ${{ inputs.package-manager }} run ${{ inputs.release-script }}
-          createGithubReleases: ${{ inputs.create-github-releases }}
+          publish-script: ${{ inputs.package-manager }} run ${{ inputs.release-script }}
+          create-github-releases: ${{ inputs.create-github-releases }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
