@@ -619,9 +619,11 @@ zeros when no such commit is known: every bumped package then publishes.
 
 Publishes the stable release on push to main, after the rc → main PR has
 merged with a real `changeset version` commit baked in. Uses
-`changesets/action@v1` in publish mode — idempotent, only publishes
+`changesets/action@v2` in publish mode — idempotent, only publishes
 packages whose version isn't already on the registry, creates a GitHub
-Release per published package.
+Release per published package. The caller must use `@changesets/cli` 3:
+the action refuses CLI 2. A caller on CLI 2 stays pinned to a commit of
+this workflow from before the move to v2.
 
 ```yaml
 on:
@@ -636,10 +638,10 @@ jobs:
 
 The consuming repo must define `release:stable`. Use `changeset publish`
 — **not** `npm publish --workspaces` or `pnpm publish -r`. `changesets/
-action@v1` parses the publish command's stdout to detect what got
-published and create matching GitHub Releases; only `changeset publish`'s
-output format is recognised. The other commands publish successfully but
-silently produce no Releases.
+action@v2` reads what got published from the file `changeset publish`
+writes to `$CHANGESETS_OUTPUT`, and creates the matching tags and GitHub
+Releases from it. The other commands publish successfully but write no
+such file, so the action warns and produces no tags or Releases.
 
 ```json
 {
