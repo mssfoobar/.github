@@ -42,6 +42,11 @@ on:
                 type: string
                 default: 'ubuntu-latest'
                 description: 'Runner label to execute on. Defaults to GitHub-hosted ubuntu-latest; set to a self-hosted scale-set label (e.g. "arc-runner") to run the check on self-hosted runners.'
+            build_attestations:
+                description: "Attach BuildKit's default provenance attestation. Off by default: it turns the push into an image index that ECR scanning cannot scan."
+                required: false
+                type: boolean
+                default: false
 
         secrets:
             APP_ID:
@@ -88,6 +93,8 @@ jobs:
 
             - name: "📦 ${{ inputs.app_name }} - Build and upload container image"
               id: build_and_upload
+              env:
+                  BUILDX_NO_DEFAULT_ATTESTATIONS: ${{ inputs.build_attestations && '0' || '1' }}
               run: |
                   cd ./src
 
