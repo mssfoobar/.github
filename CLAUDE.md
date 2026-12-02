@@ -53,6 +53,7 @@ profile/
 **Quality Assurance Workflows**:
 - `sonarqube-scan.yml`: Generic SonarQube static analysis
 - `golang-sonarqube-scan.yml`: Go-specific SonarQube scan with coverage generation (default Go version: 1.25.3)
+- Both default to `runner: arc-runner`, because SonarQube QA accepts CI only from the self-hosted runners' NAT IP. They skip fork PRs on self-hosted runners. arc-runner has capacity only Mon–Fri 08:00–22:00 SGT.
 
 **AI-Assisted Development Workflows**:
 - `claude.yml`: Allows mentioning @claude in PR comments, issues, and reviews to invoke Claude Code for assistance
