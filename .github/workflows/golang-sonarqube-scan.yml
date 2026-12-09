@@ -14,11 +14,11 @@ on:
                 required: false
                 type: string
                 default: github.com/mssfoobar/*
-            runner: 
+            runner:
                 required: false
                 type: string
-                default: 'ubuntu-latest'
-                description: 'Runner label to execute on. Defaults to GitHub-hosted ubuntu-latest; set to a self-hosted scale-set label (e.g. "arc-runner") to run the check on self-hosted runners.'
+                default: 'arc-runner'
+                description: 'Runner label. Defaults to the self-hosted arc-runner: SonarQube QA accepts CI only from its NAT IP, so a GitHub-hosted runner times out connecting.'
 
 permissions:
     contents: read
@@ -26,7 +26,12 @@ permissions:
 jobs:
     sonar-scan:
         name: "SonarQube static Analysis"
+        # Self-hosted by default: SonarQube QA admits CI only from the ARC
+        # runners' NAT (54.179.5.245, AOH-9031). GitHub-hosted IP ranges came
+        # off its allowlist on 2026-11-26 (AOH-10870).
         runs-on: ${{ inputs.runner }}
+        # Never run a fork's code on a self-hosted runner.
+        if: startsWith(inputs.runner, 'ubuntu-') || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         env:
             GOPRIVATE: ${{ inputs.go_private }}
         steps:
