@@ -118,22 +118,29 @@ repository (for example `field-manager`'s AGIL Talk SDK).
 
 #### Inputs
 
-| Name                       | Description                                                                         | Required | Default         |
-| -------------------------- | ----------------------------------------------------------------------------------- | -------- | --------------- |
-| `org_name`                 | Organization that owns the repository to build (e.g. mssfoobar)                     | Yes      | -               |
-| `repository`               | Repository name to build instead of the caller's (needs the App secrets)            | No       | caller's        |
-| `ref`                      | Branch, tag or SHA to build                                                         | No       | triggering ref  |
-| `working_directory`        | Directory holding the Gradle wrapper                                                | No       | `.`             |
-| `gradle_tasks`             | Space-separated Gradle tasks (e.g. `:app:assembleDevDebug`)                         | Yes      | -               |
-| `environment`              | Caller's GitHub Environment to read secrets from                                    | No       | -               |
-| `env_secrets`              | Space-separated secret names exported as environment variables for Gradle           | No       | -               |
-| `decode_files`             | Lines of `SECRET_NAME=path`; each base64 secret is decoded to that path             | No       | -               |
-| `artifact_name`            | Artifact to upload; nothing is uploaded when empty                                  | No       | -               |
-| `artifact_path`            | Paths to upload, one per line                                                       | No       | -               |
-| `retention_days`           | Days to keep the artifact                                                           | No       | `7`             |
-| `cache_write_all_branches` | Save the Gradle cache from every branch, not only the default one                   | No       | `false`         |
-| `java_version`             | Temurin JDK that runs Gradle                                                        | No       | `21`            |
-| `runner`                   | Runner label (e.g. `arc-runner`)                                                    | No       | `ubuntu-latest` |
+| Name                       | Description                                                               | Required | Default                   |
+| -------------------------- | ------------------------------------------------------------------------- | -------- | ------------------------- |
+| `org_name`                 | Organization that owns the repository to build (e.g. mssfoobar)           | Yes      | -                         |
+| `repository`               | Repository name to build instead of the caller's (needs the App secrets)  | No       | caller's                  |
+| `ref`                      | Branch, tag or SHA to build                                               | No       | triggering ref            |
+| `working_directory`        | Directory holding the Gradle wrapper                                      | No       | `.`                       |
+| `gradle_tasks`             | Space-separated Gradle tasks (e.g. `:app:assembleDevDebug`)               | Yes      | -                         |
+| `environment`              | Caller's GitHub Environment to read secrets from                          | No       | -                         |
+| `env_secrets`              | Space-separated secret names exported as environment variables for Gradle | No       | -                         |
+| `decode_files`             | Lines of `SECRET_NAME=path`; each base64 secret is decoded to that path   | No       | -                         |
+| `artifact_name`            | Artifact to upload; nothing is uploaded when empty                        | No       | -                         |
+| `artifact_path`            | Paths to upload, one per line                                             | No       | -                         |
+| `retention_days`           | Days to keep the artifact                                                 | No       | `7`                       |
+| `cache_write_all_branches` | Save the Gradle cache from every branch, not only the default one         | No       | `false`                   |
+| `java_version`             | Temurin JDK that runs Gradle                                              | No       | `21`                      |
+| `runner`                   | Runner label (e.g. `arc-runner`)                                          | No       | `ubuntu-latest`           |
+| `sca_scan`                 | Scan `sca_project`'s dependencies for known vulnerabilities (see below)   | No       | `false`                   |
+| `sca_project`              | Gradle project to scan (e.g. `:agiltalk`); required with `sca_scan`       | No       | -                         |
+| `sca_configuration`        | Configuration to scan: what ships, not the build tools                    | No       | `releaseRuntimeClasspath` |
+| `sca_fail_severities`      | Severities that fail the job, comma-separated; empty reports only         | No       | `HIGH,CRITICAL`           |
+| `sca_fail_unfixed`         | Also fail on findings that have no fixed version yet                      | No       | `false`                   |
+| `sca_ignore_file`          | Accepted findings, relative to `working_directory`                        | No       | `.trivyignore.yaml`       |
+| `sca_init_script`          | The repository's own copy of the SBOM init script, for local runs         | No       | built-in                  |
 
 #### Secrets
 
@@ -162,6 +169,7 @@ This workflow:
 3. Restores the Gradle cache (`setup-gradle`) and the Android SDK platforms and build-tools AGP downloads (`actions/cache`)
 4. Exports the named secrets and decodes the named files
 5. Runs the Gradle tasks and uploads the artifact
+6. With `sca_scan`, scans the dependencies the project ships (see [Dependency scan](#dependency-scan))
 
 Caches belong to the caller's repository (10 GB each) and expire after 7 days unused, so a caller that builds on
 demand can add a twice-weekly `schedule` to keep them warm. Artifacts count toward the organization's storage;
@@ -185,6 +193,79 @@ jobs:
         # Without this, the dev environment's secrets reach the workflow empty.
         secrets: inherit
 ```
+
+#### Dependency scan
+
+With `sca_scan: true`, the job also checks the dependencies that `sca_project` ships for known vulnerabilities
+(software composition analysis). Web services get this from ECR's image scanning. An Android library ships an `.aar`,
+not an image, so it needs a scan of its own (AOH-11056).
+
+**The tool is Trivy, run on a CycloneDX SBOM.** It's free and needs no account or credential. The organization has no
+Snyk licence, and GitHub code scanning on a private repository needs GitHub Advanced Security, which it doesn't have
+either. Amazon Inspector's SBOM scan returns its findings only to the job that asks, so they wouldn't join the ECR
+findings anyway, and it's billed per scan. Trivy's ignore file also gives each accepted finding a reason and an expiry
+date.
+
+How it runs:
+
+1. An init script that's part of this workflow adds a `scaSbom` task and writes a CycloneDX SBOM of
+   `sca_configuration` (by default `releaseRuntimeClasspath`, which is what reaches an app) from Gradle's resolved
+   dependency graph. Neither the build nor what it publishes changes. A dependency that doesn't resolve fails the step,
+   because a partial SBOM would scan clean. A repository that wants to run the same script locally keeps a copy and
+   names it in `sca_init_script`.
+2. Trivy, a pinned release checked against its SHA-256, scans the SBOM. Its vulnerability database is cached, and only
+   the default branch or a scheduled run saves it (or every branch, with `cache_write_all_branches`).
+3. The job summary lists every finding and every suppressed one. The job fails on findings at `sca_fail_severities`
+   (HIGH and CRITICAL by default) that have a fixed version, and with `sca_fail_unfixed` on the others too.
+4. An artifact named after the project and configuration (for example `sca-agiltalk-releaseRuntimeClasspath`) holds
+   the SBOM, Trivy's JSON and table reports, and the summary.
+
+The scan runs after the Gradle tasks even when they fail, so a pull request learns both answers from one run. It needs
+a Linux x64 runner. The build tools (the buildscript `classpath`, `androidLintTool`) aren't scanned: nothing of them
+ships.
+
+**Accepting a finding.** Upgrade the dependency where you can. Otherwise add the finding to `sca_ignore_file`
+(`.trivyignore.yaml` in `working_directory` by default) with a `statement`, which is the reason, and an `expired_at`
+date at most 90 days ahead, when someone looks at it again:
+
+```yaml
+vulnerabilities:
+    - id: CVE-2026-12345
+      purls:
+          - pkg:maven/com.squareup.okhttp3/okhttp@4.12.0
+      statement: "Not reachable: the SDK never parses untrusted URLs with HttpUrl."
+      expired_at: 2027-03-01
+```
+
+Past its `expired_at`, an entry stops applying, and the finding fails the job again. An entry without a `statement`
+still applies, with a warning.
+
+**Scheduled scan.** A new vulnerability can be published against a dependency that hasn't changed, and a scan on pull
+requests only misses it. Call the workflow on a schedule as well, from the default branch. On `arc-runner`, schedule
+Monday to Friday only: the runners have no capacity at weekends, and GitHub cancels a job that has waited 24 hours.
+GitHub tells the person who last changed the `cron` line when a scheduled run fails.
+
+```yaml
+on:
+    pull_request:
+    schedule:
+        - cron: "30 0 * * 1-5" # 08:30 SGT, Monday to Friday
+
+jobs:
+    gradle:
+        uses: mssfoobar/.github/.github/workflows/android-gradle-build.yml@<commit SHA>
+        with:
+            org_name: ${{ github.repository_owner }}
+            working_directory: android-sdk
+            gradle_tasks: ":agiltalk:testDebugUnitTest"
+            sca_scan: true
+            sca_project: ":agiltalk"
+            runner: arc-runner
+```
+
+**Upgrading Trivy.** Change `TRIVY_VERSION` and `TRIVY_SHA256` in the "Install Trivy" step, taking both from the
+release's `trivy_<version>_checksums.txt`. Don't switch to `aquasecurity/trivy-action` or `setup-trivy`: in March 2026
+their tags were rewritten to steal CI secrets (GHSA-69fq-xp46-6x23).
 
 ## Example Usage
 
