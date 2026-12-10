@@ -71,6 +71,41 @@ on:
                 type: string
                 default: "ubuntu-latest"
                 description: 'Runner label to execute on. Defaults to GitHub-hosted ubuntu-latest; set to a self-hosted scale-set label (e.g. "arc-runner") to run on self-hosted runners.'
+            sca_scan:
+                required: false
+                type: boolean
+                default: false
+                description: "Scan the dependencies of sca_project for known vulnerabilities, after the Gradle tasks: Trivy on a CycloneDX SBOM of sca_configuration"
+            sca_project:
+                required: false
+                type: string
+                default: ""
+                description: "Gradle project to scan, e.g. ':agiltalk'. Required with sca_scan."
+            sca_configuration:
+                required: false
+                type: string
+                default: "releaseRuntimeClasspath"
+                description: "Configuration of sca_project to scan: what ships to users, not the build tools"
+            sca_fail_severities:
+                required: false
+                type: string
+                default: "HIGH,CRITICAL"
+                description: "Severities that fail the job (UNKNOWN, LOW, MEDIUM, HIGH, CRITICAL), comma-separated. Empty reports without failing."
+            sca_fail_unfixed:
+                required: false
+                type: boolean
+                default: false
+                description: "Also fail on a finding that has no fixed version yet. Either way, it's reported."
+            sca_ignore_file:
+                required: false
+                type: string
+                default: ".trivyignore.yaml"
+                description: "Accepted findings, relative to working_directory. Each entry gives a statement (the reason) and an expired_at date. Nothing is suppressed when the file doesn't exist."
+            sca_init_script:
+                required: false
+                type: string
+                default: ""
+                description: "Optional. The repository's own copy of the SBOM init script, relative to working_directory, e.g. to run the same file locally. Defaults to the copy in this workflow."
 
         secrets:
             APP_ID:
@@ -175,6 +210,7 @@ jobs:
                   done <<<"$DECODE_FILES"
 
             - name: Run Gradle
+              id: gradle
               working-directory: ${{ inputs.working_directory }}
               env:
                   GRADLE_TASKS: ${{ inputs.gradle_tasks }}
@@ -187,4 +223,306 @@ jobs:
                   name: ${{ inputs.artifact_name }}
                   path: ${{ inputs.artifact_path }}
                   if-no-files-found: error
+                  retention-days: ${{ inputs.retention_days }}
+
+            # Dependency scan (sca_scan). The SBOM lists what sca_configuration
+            # resolves to, and Trivy checks it against its vulnerability
+            # database. Each step below runs when the one before it worked, even
+            # after failed Gradle tasks, so a pull request learns both answers
+            # from one run.
+            - name: Write the SBOM
+              id: sbom
+              if: ${{ !cancelled() && inputs.sca_scan && (success() || steps.gradle.outcome == 'failure') }}
+              working-directory: ${{ inputs.working_directory }}
+              env:
+                  SCA_PROJECT: ${{ inputs.sca_project }}
+                  SCA_CONFIGURATION: ${{ inputs.sca_configuration }}
+                  SCA_INIT_SCRIPT: ${{ inputs.sca_init_script }}
+              run: |
+                  set -euo pipefail
+                  if [ -z "$SCA_PROJECT" ]; then
+                      echo "::error::sca_scan needs sca_project, the Gradle project to scan (e.g. ':agiltalk')."
+                      exit 1
+                  fi
+                  out="$RUNNER_TEMP/sca"
+                  mkdir -p "$out"
+                  # The built-in init script. A repository that wants to run the
+                  # same file locally keeps a copy and names it in sca_init_script.
+                  cat > "$out/sca-sbom.gradle" <<'GRADLE'
+                  // Writes a CycloneDX SBOM of one dependency configuration of a Gradle project,
+                  // for the dependency scan in mssfoobar/.github android-gradle-build.yml.
+                  // It's an init script, so the build, and what it publishes, stay unchanged.
+                  //
+                  //   ./gradlew --init-script sca-sbom.gradle --no-configuration-cache \
+                  //       -Psca.configuration=releaseRuntimeClasspath \
+                  //       -Psca.output=/absolute/path/sbom.cdx.json :agiltalk:scaSbom
+                  //
+                  // It resolves the dependency graph only (POMs and module metadata), not the
+                  // artifacts. A dependency that doesn't resolve fails the task: a partial SBOM
+                  // would scan clean while missing vulnerabilities.
+                  import groovy.json.JsonOutput
+                  import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+                  import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+                  import org.gradle.api.artifacts.result.ResolvedDependencyResult
+                  import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+
+                  allprojects { p ->
+                      def configurationName = (p.findProperty('sca.configuration') ?: 'releaseRuntimeClasspath').toString()
+                      def outputPath = p.findProperty('sca.output')
+
+                      p.tasks.register('scaSbom') { t ->
+                          t.group = 'verification'
+                          t.description = "Writes a CycloneDX SBOM of ${configurationName} (-Psca.configuration) to -Psca.output."
+                          t.outputs.upToDateWhen { false }
+
+                          def configuration = p.configurations.findByName(configurationName)
+                          if (configuration == null || !configuration.canBeResolved) {
+                              def candidates = p.configurations.findAll { it.canBeResolved && it.name.toLowerCase().endsWith('runtimeclasspath') }*.name.sort()
+                              throw new GradleException("${p.path} has no resolvable configuration '${configurationName}'. " +
+                                  "Runtime classpaths it has: ${candidates ?: 'none'}.")
+                          }
+                          def rootComponent = configuration.incoming.resolutionResult.rootComponent
+                          def outputFile = outputPath ? new File(outputPath.toString()) : p.layout.buildDirectory.file('sca/sbom.cdx.json').get().asFile
+                          def subject = [group: p.group.toString(), name: p.name, version: p.version.toString()]
+
+                          t.doLast {
+                              def enc = { String s -> URLEncoder.encode(s, 'UTF-8').replace('+', '%20') }
+                              def refOf = { id ->
+                                  id instanceof ModuleComponentIdentifier
+                                      ? "pkg:maven/${enc(id.group)}/${enc(id.module)}@${enc(id.version)}".toString()
+                                      : (id instanceof ProjectComponentIdentifier ? "project:${id.projectPath}".toString() : id.displayName)
+                              }
+
+                              def root = rootComponent.get()
+                              def components = new TreeMap()
+                              def graph = new TreeMap()
+                              def unresolved = new TreeSet()
+                              def queue = new ArrayDeque([root])
+                              while (!queue.isEmpty()) {
+                                  def c = queue.poll()
+                                  def ref = refOf(c.id)
+                                  if (graph.containsKey(ref)) continue
+                                  def dependsOn = new TreeSet()
+                                  c.dependencies.each { d ->
+                                      if (d instanceof UnresolvedDependencyResult) {
+                                          unresolved << "${d.attempted.displayName}: ${d.failure.message}".toString()
+                                      } else if (d instanceof ResolvedDependencyResult && !d.constraint) {
+                                          dependsOn << refOf(d.selected.id)
+                                          queue << d.selected
+                                      }
+                                  }
+                                  graph[ref] = dependsOn
+                                  def id = c.id
+                                  if (id instanceof ModuleComponentIdentifier) {
+                                      components[ref] = [type: 'library', 'bom-ref': ref, group: id.group, name: id.module,
+                                                         version: id.version, purl: ref]
+                                  }
+                              }
+                              if (unresolved) {
+                                  throw new GradleException("${configurationName} has dependencies that don't resolve, so the SBOM " +
+                                      "would be incomplete:\n  " + unresolved.join('\n  '))
+                              }
+
+                              def bom = [
+                                  bomFormat   : 'CycloneDX',
+                                  specVersion : '1.5',
+                                  version     : 1,
+                                  metadata    : [
+                                      tools     : [components: [[type: 'application', group: 'mssfoobar', name: 'sca-sbom.gradle']]],
+                                      component : [type: 'library', 'bom-ref': refOf(root.id), group: subject.group,
+                                                   name: subject.name, version: subject.version],
+                                      properties: [[name: 'mssfoobar:sca:configuration', value: configurationName]],
+                                  ],
+                                  components  : components.values().toList(),
+                                  dependencies: graph.collect { ref, deps -> [ref: ref, dependsOn: deps.toList()] },
+                              ]
+                              outputFile.parentFile.mkdirs()
+                              outputFile.setText(JsonOutput.prettyPrint(JsonOutput.toJson(bom)) + '\n', 'UTF-8')
+                              t.logger.lifecycle("SBOM of ${p.path} ${configurationName}: ${components.size()} packages, ${outputFile}")
+                          }
+                      }
+                  }
+                  GRADLE
+                  init="$out/sca-sbom.gradle"
+                  if [ -n "$SCA_INIT_SCRIPT" ]; then
+                      init="$(realpath "$SCA_INIT_SCRIPT")"
+                  fi
+                  # A Gradle run of its own, without the configuration cache, which
+                  # the init script isn't written for.
+                  ./gradlew --init-script "$init" --no-configuration-cache \
+                      -Psca.configuration="$SCA_CONFIGURATION" -Psca.output="$out/sbom.cdx.json" \
+                      "${SCA_PROJECT%:}:scaSbom"
+                  # An artifact name unique per project and configuration, so two
+                  # scans in one workflow run (a matrix, say) don't collide.
+                  name="$(printf '%s' "$SCA_PROJECT" | tr -s ':' '-' | sed 's/^-//; s/-$//')"
+                  echo "artifact=sca-${name:-root}-${SCA_CONFIGURATION}" >> "$GITHUB_OUTPUT"
+
+            # Not aquasecurity/trivy-action or setup-trivy: on 19-20 March 2026
+            # their tags were rewritten to steal CI secrets (GHSA-69fq-xp46-6x23).
+            # A pinned release, checked against the SHA-256 recorded here, can't
+            # be swapped underneath us. To upgrade, take both values from the
+            # release's trivy_<version>_checksums.txt.
+            - name: Install Trivy
+              id: trivy
+              if: ${{ !cancelled() && steps.sbom.outcome == 'success' }}
+              env:
+                  TRIVY_VERSION: "0.76.2"
+                  TRIVY_SHA256: "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
+              run: |
+                  set -euo pipefail
+                  if [ "$RUNNER_OS" != Linux ] || [ "$RUNNER_ARCH" != X64 ]; then
+                      echo "::error::The dependency scan installs Trivy for Linux x64, and this runner is $RUNNER_OS $RUNNER_ARCH."
+                      exit 1
+                  fi
+                  tarball="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+                  curl -fsSL --retry 3 -o "$RUNNER_TEMP/$tarball" \
+                      "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${tarball}"
+                  echo "${TRIVY_SHA256}  $RUNNER_TEMP/$tarball" | sha256sum -c -
+                  mkdir -p "$RUNNER_TEMP/trivy-bin"
+                  tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/trivy-bin" trivy
+                  rm "$RUNNER_TEMP/$tarball"
+                  echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
+                  echo "TRIVY_VERSION=$TRIVY_VERSION" >> "$GITHUB_ENV"
+                  echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+            # Trivy refreshes the database when it's out of date, so a day-old
+            # copy costs one download. Saved like the Gradle cache: from the
+            # default branch (and its schedule) unless cache_write_all_branches.
+            - name: Restore the vulnerability database
+              id: trivy-db
+              if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
+              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ runner.temp }}/trivy-cache/db
+                  key: trivy-db-${{ runner.os }}-${{ steps.trivy.outputs.date }}
+                  restore-keys: trivy-db-${{ runner.os }}-
+
+            - name: Scan the dependencies
+              id: sca
+              if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
+              working-directory: ${{ inputs.working_directory }}
+              env:
+                  SCA_IGNORE_FILE: ${{ inputs.sca_ignore_file }}
+                  TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
+                  TRIVY_DISABLE_TELEMETRY: "true"
+                  TRIVY_SKIP_VERSION_CHECK: "true"
+                  TRIVY_NO_PROGRESS: "true"
+              run: |
+                  set -euo pipefail
+                  out="$RUNNER_TEMP/sca"
+                  ignore=""
+                  if [ -n "$SCA_IGNORE_FILE" ] && [ -f "$SCA_IGNORE_FILE" ]; then
+                      ignore="$SCA_IGNORE_FILE"
+                  else
+                      echo "No ignore file at '$SCA_IGNORE_FILE', so nothing is suppressed."
+                  fi
+                  # Every severity goes into the report; the next step decides what fails.
+                  trivy sbom --ignorefile "$ignore" --show-suppressed \
+                      --format json --output "$out/report.json" "$out/sbom.cdx.json"
+                  trivy convert --ignorefile "" --show-suppressed \
+                      --format table --output "$out/report.txt" "$out/report.json"
+                  cat "$out/report.txt"
+
+            - name: Save the vulnerability database
+              if: ${{ !cancelled() && steps.sca.outcome == 'success' && steps.trivy-db.outputs.cache-hit != 'true' && (inputs.cache_write_all_branches || github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch) }}
+              uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ runner.temp }}/trivy-cache/db
+                  key: ${{ steps.trivy-db.outputs.cache-primary-key }}
+
+            # Writes the findings to the job summary, and fails on the ones at
+            # sca_fail_severities that have a fixed version (or any, with
+            # sca_fail_unfixed). tests/android-gradle-build-sca.test.mjs runs it.
+            - name: Check the findings against the threshold
+              if: ${{ !cancelled() && steps.sca.outcome == 'success' }}
+              env:
+                  FAIL_SEVERITIES: ${{ inputs.sca_fail_severities }}
+                  FAIL_UNFIXED: ${{ inputs.sca_fail_unfixed }}
+                  SCA_PROJECT: ${{ inputs.sca_project }}
+                  SCA_CONFIGURATION: ${{ inputs.sca_configuration }}
+                  SCA_IGNORE_FILE: ${{ inputs.sca_ignore_file }}
+              run: |
+                  set -euo pipefail
+                  out="$RUNNER_TEMP/sca"
+                  severities="$(printf '%s' "$FAIL_SEVERITIES" | tr 'a-z,' 'A-Z ')"
+                  for s in $severities; do
+                      case "$s" in
+                          UNKNOWN | LOW | MEDIUM | HIGH | CRITICAL) ;;
+                          *)
+                              echo "::error::sca_fail_severities has '$s'. Use UNKNOWN, LOW, MEDIUM, HIGH or CRITICAL, comma-separated."
+                              exit 1
+                              ;;
+                      esac
+                  done
+                  # shellcheck disable=SC2086 # one argument per severity
+                  sev="$(jq -cn '$ARGS.positional' --args $severities)"
+                  findings='
+                      def rank: {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}[.] // 4;
+                      def cell: tostring | gsub("[\r\n]+"; " ") | gsub("\\|"; "\\|");
+                      def findings:
+                          [.Results[]? | .Vulnerabilities[]?]
+                          | unique_by([.VulnerabilityID, .PkgName, .InstalledVersion])
+                          | map(.Severity as $s
+                              | . + {fails: (any($sev[]; . == $s) and ($unfixed or ((.FixedVersion // "") != "")))})
+                          | sort_by([(.fails | not), (.Severity | rank), .PkgName, .VulnerabilityID]);
+                      def suppressed: [.Results[]? | .ExperimentalModifiedFindings[]?];'
+                  args=(--argjson sev "$sev" --argjson unfixed "$FAIL_UNFIXED")
+                  jq -r "${args[@]}" \
+                      --arg project "$SCA_PROJECT" --arg configuration "$SCA_CONFIGURATION" \
+                      --arg ignore "$SCA_IGNORE_FILE" --arg trivy "${TRIVY_VERSION:-}" \
+                      --argjson packages "$(jq '.components | length' "$out/sbom.cdx.json")" \
+                      "$findings"'
+                      findings as $all
+                      | ($all | map(select(.fails)) | length) as $failing
+                      | suppressed as $suppressed
+                      | "### Dependency scan: `\($project)` `\($configuration)`",
+                        "",
+                        "Trivy \($trivy) checked \($packages) packages. "
+                          + (if ($sev | length) == 0 then "Nothing fails the job: report only."
+                            elif $unfixed then "Findings at \($sev | join(", ")) fail the job."
+                            else "Findings at \($sev | join(", ")) that have a fixed version fail the job." end),
+                        "",
+                        (if ($all | length) == 0 then "No known vulnerabilities."
+                        else
+                          "**\($failing) of \($all | length) findings fail the job.**",
+                          "",
+                          "| Fails | Severity | Package | Installed | Fixed in | Vulnerability |",
+                          "| --- | --- | --- | --- | --- | --- |",
+                          ($all[]
+                            | (if (.PrimaryURL // "") != "" then "[\(.VulnerabilityID)](\(.PrimaryURL))" else .VulnerabilityID end) as $id
+                            | "| \(if .fails then "**yes**" else "" end) | \(.Severity) | \(.PkgName | cell) | \(.InstalledVersion | cell) | \(.FixedVersion // "" | cell) | \($id) \(.Title // "" | cell) |")
+                        end),
+                        (if ($suppressed | length) > 0 then
+                          "",
+                          "Suppressed in `\($ignore)` (\($suppressed | length)):",
+                          "",
+                          "| Severity | Package | Vulnerability | Statement |",
+                          "| --- | --- | --- | --- |",
+                          ($suppressed[]
+                            | "| \(.Finding.Severity) | \(.Finding.PkgName | cell) | \(.Finding.VulnerabilityID) | \(.Statement // "" | cell) |")
+                        else empty end)' \
+                      "$out/report.json" > "$out/summary.md"
+                  cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+                  unexplained="$(jq "${args[@]}" "$findings"'suppressed | map(select((.Statement // "") == "")) | length' "$out/report.json")"
+                  if [ "$unexplained" -gt 0 ]; then
+                      echo "::warning title=Dependency scan::$unexplained suppressed finding(s) in $SCA_IGNORE_FILE have no statement. Give each entry a statement (the reason) and an expired_at date."
+                  fi
+                  failing="$(jq "${args[@]}" "$findings"'findings | map(select(.fails)) | length' "$out/report.json")"
+                  if [ "$failing" -gt 0 ]; then
+                      echo "::error title=Dependency scan::$failing finding(s) in $SCA_PROJECT $SCA_CONFIGURATION fail the job (the job summary lists them). Upgrade the dependency, or accept the finding in $SCA_IGNORE_FILE with a statement and an expired_at date."
+                      exit 1
+                  fi
+                  echo "No findings fail the job."
+
+            - name: Upload the dependency scan
+              if: ${{ !cancelled() && steps.sbom.outcome == 'success' }}
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: ${{ steps.sbom.outputs.artifact }}
+                  path: |
+                      ${{ runner.temp }}/sca/sbom.cdx.json
+                      ${{ runner.temp }}/sca/report.json
+                      ${{ runner.temp }}/sca/report.txt
+                      ${{ runner.temp }}/sca/summary.md
                   retention-days: ${{ inputs.retention_days }}

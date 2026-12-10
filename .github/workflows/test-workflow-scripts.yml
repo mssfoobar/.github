@@ -4,7 +4,8 @@ name: Test workflow scripts
 # composite action, such as npm-snapshot-publish's content gate
 # (tests/npm-snapshot-publish-gate.test.mjs), the Claude Code cache
 # (tests/claude-code-cache.test.mjs), android-gradle-build's secret export
-# (tests/android-gradle-build-secrets.test.mjs) and monorepo-changeset-release's
+# (tests/android-gradle-build-secrets.test.mjs) and dependency-scan threshold
+# (tests/android-gradle-build-sca.test.mjs), and monorepo-changeset-release's
 # release planning (tests/monorepo-changeset-release.test.mjs).
 
 on:
